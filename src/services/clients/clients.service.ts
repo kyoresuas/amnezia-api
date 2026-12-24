@@ -158,7 +158,9 @@ export class ClientsService {
 
       const service = this.getServiceByProtocol(protocol);
 
-      return service.createClient(clientName, { expiresAt });
+      return this.lockFor(protocol).runExclusive(() =>
+        service.createClient(clientName, { expiresAt }),
+      );
     });
   }
 

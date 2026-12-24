@@ -8,9 +8,10 @@ export const rebootServerHandler: AppFastifyHandler<RebootServerType> = async (
   req,
   reply,
 ) => {
+  const i18n = req.i18n || i18next;
   const serverService = di.container.resolve<ServerService>(ServerService.key);
 
   await serverService.rebootServer();
 
-  reply.code(200).send({ message: i18next.t("services.server.REBOOTING") });
+  reply.code(200).send({ message: i18n.t("services.server.REBOOTING") });
 };

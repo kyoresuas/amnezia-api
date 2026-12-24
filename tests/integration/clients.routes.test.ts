@@ -112,4 +112,24 @@ describe("clients routes", () => {
     expect(english.statusCode).toBe(401);
     expect(english.json()).toEqual({ message: "Not Authorized" });
   });
+
+  // Тестирование локализованного сообщения в успешном ответе PATCH /clients
+  it("returns a localized success message according to Accept-Language", async () => {
+    const english = await app.inject({
+      method: "PATCH",
+      url: "/clients",
+      headers: {
+        ...AUTH_HEADERS,
+        "accept-language": "en",
+      },
+      payload: {
+        clientId: "existing-client",
+        protocol: Protocol.AMNEZIAWG,
+        expiresAt: null,
+      },
+    });
+
+    expect(english.statusCode).toBe(200);
+    expect(english.json()).toEqual({ message: "Successfully saved" });
+  });
 });

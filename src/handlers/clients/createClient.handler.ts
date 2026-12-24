@@ -8,7 +8,8 @@ export const createClientHandler: AppFastifyHandler<CreateClientType> = async (
   req,
   reply,
 ) => {
-  const { clientName, expiresAt, protocol = Protocol.AMNEZIAWG } = req.body;
+  const { clientName, expiresAt, protocol = Protocol.AMNEZIAWG3 } = req.body;
+  const i18n = req.i18n || i18next;
 
   const clientsService = di.container.resolve<ClientsService>(
     ClientsService.key,
@@ -25,7 +26,7 @@ export const createClientHandler: AppFastifyHandler<CreateClientType> = async (
   });
 
   reply.code(200).send({
-    message: i18next.t("swagger.messages.SAVED"),
+    message: i18n.t("swagger.messages.SAVED"),
     client: {
       id,
       config,

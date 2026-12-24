@@ -198,7 +198,7 @@ describe("ClientsService", () => {
       createClientRecord({ username: "existing", protocol: Protocol.XRAY }),
     ]);
     const amneziaWg = createProtocolServiceMock(Protocol.AMNEZIAWG);
-      const amneziaWg3 = createProtocolServiceMock(Protocol.AMNEZIAWG3);
+    const amneziaWg3 = createProtocolServiceMock(Protocol.AMNEZIAWG3);
     const service = new ClientsService(
       xray.service,
       amneziaWg.service,
@@ -230,5 +230,57 @@ describe("ClientsService", () => {
       amneziaWg.spies.createClient.mock.calls.length +
       amneziaWg3.spies.createClient.mock.calls.length;
     expect(createCalls).toBe(1);
+  });
+
+  // Тестирование сериализации создания и удаления клиента в одном протоколе
+  it("serializes create and delete operations on the same protocol", async () => {
+    const { service, protocols } = createSubject();
+    const events: string[] = [];
+
+    let markCreateStarted!: () => void;
+    const createStarted = new Promise<void>((resolve) => {
+      markCreateStarted = resolve;
+    });
+
+    let resolveCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      resolveCreate = resolve;
+    });
+
+    protocols.amneziaWg3.spies.createClient.mockImplementationOnce(async () => {
+      events.push("create:start");
+      markCreateStarted();
+      await createGate;
+      events.push("create:end");
+      return {
+        id: "new-id",
+        config: "vpn://test",
+        protocol: Protocol.AMNEZIAWG3,
+      };
+    });
+
+    protocols.amneziaWg3.spies.deleteClient.mockImplementationOnce(async () => {
+      events.push("delete:start");
+      return true;
+    });
+
+    const createPromise = service.createClient({
+      clientName: "alice",
+      protocol: Protocol.AMNEZIAWG3,
+    });
+    await createStarted;
+
+    const deletePromise = service.deleteClient({
+      clientId: "existing-id",
+      protocol: Protocol.AMNEZIAWG3,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(events).toEqual(["create:start"]);
+
+    resolveCreate();
+    await Promise.all([createPromise, deletePromise]);
+
+    expect(events).toEqual(["create:start", "create:end", "delete:start"]);
   });
 });

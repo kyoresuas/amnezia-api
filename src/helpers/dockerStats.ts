@@ -38,7 +38,10 @@ export const parseBytes = (value: string): number | null => {
  * Привести строку вида 12.34% к числу процентов
  */
 export const parseCpuPercent = (value: string): number | null => {
-  const parsed = Number((value || "").trim().replace("%", ""));
+  const cleaned = (value || "").trim().replace("%", "").trim();
+  if (!cleaned) return null;
+
+  const parsed = Number(cleaned);
 
   return Number.isFinite(parsed) ? parsed : null;
 };

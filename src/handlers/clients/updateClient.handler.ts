@@ -9,6 +9,7 @@ export const updateClientHandler: AppFastifyHandler<UpdateClientType> = async (
   reply,
 ) => {
   const { clientId, expiresAt, protocol, status } = req.body;
+  const i18n = req.i18n || i18next;
 
   const clientsService = di.container.resolve<ClientsService>(
     ClientsService.key,
@@ -21,5 +22,5 @@ export const updateClientHandler: AppFastifyHandler<UpdateClientType> = async (
     status,
   });
 
-  reply.code(200).send({ message: i18next.t("swagger.messages.SAVED") });
+  reply.code(200).send({ message: i18n.t("swagger.messages.SAVED") });
 };

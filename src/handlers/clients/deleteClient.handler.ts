@@ -9,6 +9,7 @@ export const deleteClientHandler: AppFastifyHandler<DeleteClientType> = async (
   reply,
 ) => {
   const { clientId, protocol = Protocol.AMNEZIAWG } = req.body;
+  const i18n = req.i18n || i18next;
 
   const clientsService = di.container.resolve<ClientsService>(
     ClientsService.key,
@@ -16,5 +17,5 @@ export const deleteClientHandler: AppFastifyHandler<DeleteClientType> = async (
 
   await clientsService.deleteClient({ clientId, protocol });
 
-  reply.code(200).send({ message: i18next.t("swagger.messages.DELETED") });
+  reply.code(200).send({ message: i18n.t("swagger.messages.DELETED") });
 };

@@ -57,6 +57,8 @@ describe("dockerStats", () => {
   // Тестирование преобразования CPU, памяти и сети
   it("parses CPU, memory and network stats", () => {
     expect(parseCpuPercent("12.34%")).toBe(12.34);
+    expect(parseCpuPercent("")).toBeNull();
+    expect(parseCpuPercent("--")).toBeNull();
     expect(parseMemUsage("12MiB / 2GiB")).toEqual({
       usage: 12_582_912,
       limit: 2_147_483_648,

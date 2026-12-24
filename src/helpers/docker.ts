@@ -7,7 +7,7 @@ const execAsync = promisify(exec);
 
 /**
  * Получить список запущенных Docker-контейнеров
- * Если Docker недоступен, то возвращаемпустой список
+ * Если Docker недоступен, то возвращаем пустой список
  */
 export async function listRunningDockerContainers(): Promise<Set<string>> {
   try {
