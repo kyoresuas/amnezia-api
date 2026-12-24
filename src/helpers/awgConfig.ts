@@ -1,5 +1,10 @@
+import {
+  AwgParams,
+  AwgVersion,
+  WgConfigPeer,
+  WgDumpPeerStats,
+} from "@/types/amnezia";
 import { AppContract } from "@/contracts/app";
-import { AwgParams, AwgVersion } from "@/types/amnezia";
 
 // Базовые параметры обфускации, общие для всех версий AmneziaWG
 const BASE_KEYS: readonly string[] = ["Jc", "Jmin", "Jmax", "S1", "S2"];
@@ -139,3 +144,67 @@ export const dropEmptyConfigLines = (config: string): string =>
     .split("\n")
     .filter((line) => !/^\s*\S+\s*=\s*$/.test(line))
     .join("\n");
+
+/**
+ * Разобрать секции [Peer] из конфига WireGuard/AmneziaWG
+ */
+export const parseWgConfigPeers = (config: string): WgConfigPeer[] => {
+  if (!config) return [];
+
+  const sections = config.split("[Peer]").slice(1);
+  const peers: WgConfigPeer[] = [];
+
+  for (const section of sections) {
+    const id = section.match(/PublicKey\s*=\s*([^\s]+)/i)?.[1];
+    if (!id) continue;
+
+    const allowedIps =
+      section
+        .match(/AllowedIPs\s*=\s*([^\n]+)/i)?.[1]
+        ?.split(",")
+        .map((item) => item.trim())
+        .filter(Boolean) ?? [];
+
+    peers.push({ id, allowedIps });
+  }
+
+  return peers;
+};
+
+/**
+ * Разобрать вывод dump WireGuard/AmneziaWG для получения runtime-статистики
+ */
+export const parseWgDumpStats = (
+  dump: string,
+): Map<string, WgDumpPeerStats> => {
+  const stats = new Map<string, WgDumpPeerStats>();
+
+  if (!dump) return stats;
+
+  for (const rawLine of dump.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const parts = line.split("\t");
+    if (parts.length < 8) continue;
+
+    const id = parts[0];
+    if (!id) continue;
+
+    const endpoint = parts[2] && parts[2] !== "(none)" ? parts[2] : null;
+    const rawHandshake = Number(parts[4]) || 0;
+    const lastHandshake =
+      rawHandshake > AppContract.WG.HANDSHAKE_NANO_THRESHOLD
+        ? Math.floor(rawHandshake / 1_000_000_000)
+        : rawHandshake;
+
+    stats.set(id, {
+      endpoint,
+      lastHandshake,
+      received: Number(parts[5]) || 0,
+      sent: Number(parts[6]) || 0,
+    });
+  }
+
+  return stats;
+};

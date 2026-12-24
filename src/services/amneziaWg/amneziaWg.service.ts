@@ -11,6 +11,7 @@ import { AmneziaBackupData } from "@/types/server";
 import { Protocol, ClientErrorCode } from "@/types/shared";
 import { encodeVpnConfig } from "@/helpers/encodeVpnConfig";
 import { ClientTableEntry, IAmneziaConnection } from "@/types/amnezia";
+import { parseWgDumpStats, parseWgConfigPeers } from "@/helpers/awgConfig";
 
 /**
  * Сервис для работы с AmneziaWG
@@ -139,38 +140,27 @@ export class AmneziaWgService {
   }
 
   /**
-   * Получить список клиентов из wg dump
+   * Получить список клиентов: wg0.conf — источник истины, dump — runtime-статистика
    */
   async getClients(): Promise<ClientRecord[]> {
-    const dump = await this.amneziaWg.getWgDump();
-
-    if (!dump) return [];
-
     const now = Math.floor(Date.now() / 1000);
 
-    // Разбиваем на строки
-    const peers = dump
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .filter((line) => {
-        const parts = line.split("\t");
-        const endpoint = parts[2] || null;
-        const allowed = parts[3] || null;
-        return (
-          parts.length >= 8 &&
-          (endpoint?.includes(":") || allowed?.includes("/"))
-        );
-      });
+    const [config, dump, clientsTable] = await Promise.all([
+      this.amneziaWg.readWgConfig(),
+      this.amneziaWg.getWgDump(),
+      this.amneziaWg.readClientsTable(),
+    ]);
+
+    const configPeers = parseWgConfigPeers(config);
+    if (!configPeers.length) return [];
+
+    const dumpStats = parseWgDumpStats(dump);
 
     // Получаем данные клиентов (username/label/expiresAt) из clientsTable
     const userData: Record<
       string,
       { name: string; peerNames: string[]; expiresAt?: number }
     > = {};
-
-    // Считываем clientsTable
-    const clientsTable = await this.amneziaWg.readClientsTable();
 
     // Проходим по всем клиентам в clientsTable
     for (const client of clientsTable) {
@@ -205,38 +195,17 @@ export class AmneziaWgService {
       }
     }
 
-    // Преобразуем peers в список peer'ов
-    const peerEntries: (ClientPeer & { username: string })[] = peers.map(
-      (peer) => {
-        const parts = peer.split("\t");
-
-        // id
-        const id = parts[0];
-
-        // endpoint
-        const endpoint = parts[2] && parts[2] !== "(none)" ? parts[2] : null;
-
-        // allowedIps
-        const allowedIps = parts[3].split(",").map((s) => s.trim());
-
-        // lastHandshake
-        const lastHandshake =
-          Number(parts[4]) > AppContract.WG.HANDSHAKE_NANO_THRESHOLD
-            ? Math.floor(Number(parts[4]) / 1_000_000_000)
-            : Number(parts[4]);
-
-        // received
-        const received = Number(parts[5]);
-
-        // sent
-        const sent = Number(parts[6]);
-
-        // lastHandshakeSecondsAgo
-        const lastHandshakeSecondsAgo = now - lastHandshake;
-
-        // online
+    // Преобразуем peer'ов из конфига в записи клиентов с runtime-статистикой
+    const peerEntries: (ClientPeer & { username: string })[] = configPeers.map(
+      ({ id, allowedIps }) => {
+        const stats = dumpStats.get(id);
+        const endpoint = stats?.endpoint ?? null;
+        const lastHandshake = stats?.lastHandshake ?? 0;
+        const received = stats?.received ?? 0;
+        const sent = stats?.sent ?? 0;
         const online =
-          lastHandshakeSecondsAgo < AppContract.WG.ONLINE_THRESHOLD_SECONDS;
+          lastHandshake > 0 &&
+          now - lastHandshake < AppContract.WG.ONLINE_THRESHOLD_SECONDS;
 
         const username = userData[id]?.name || id;
         // label peer'а (если он был закодирован в clientsTable.userData.clientName)

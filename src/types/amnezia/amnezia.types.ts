@@ -8,6 +8,18 @@ export enum AwgVersion {
 
 export type AwgParams = Record<string, string>;
 
+export type WgConfigPeer = {
+  id: string;
+  allowedIps: string[];
+};
+
+export type WgDumpPeerStats = {
+  endpoint: string | null;
+  lastHandshake: number;
+  received: number;
+  sent: number;
+};
+
 export type RunOptions = {
   timeout?: number;
   maxBufferBytes?: number;

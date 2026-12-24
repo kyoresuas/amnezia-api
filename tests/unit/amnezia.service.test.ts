@@ -100,6 +100,152 @@ describe.each(protocolFixtures)("$name", (fixture) => {
     });
   });
 
+  // Тестирование отключения peer'а при (none) в выводе dump
+  it("reports a config-blocked peer even when the live dump shows no allowed IPs", async () => {
+    const connection = createAmneziaConnectionMock({
+      wgConfig: `[Interface]
+Address = 10.8.1.1/24
+ListenPort = 51820
+
+[Peer]
+PublicKey = blocked-config-id
+AllowedIPs = 0.0.0.0/32
+`,
+      wgDump: [
+        "blocked-config-id\tpsk\t(none)\t(none)\t0\t0\t0\toff",
+        "stale-id\tpsk\t198.51.100.10:51820\t10.8.1.5/32\t0\t100\t200\t25",
+      ].join("\n"),
+      clientsTable: [
+        {
+          clientId: "blocked-config-id",
+          userData: { clientName: "blocked-user", allowedIp: "10.8.1.4" },
+        },
+      ],
+    });
+    const { service } = createSubject(connection);
+
+    const clients = await service.getClients();
+
+    expect(clients).toHaveLength(1);
+    expect(clients[0]).toMatchObject({
+      username: "blocked-user",
+      peers: [
+        {
+          id: "blocked-config-id",
+          status: PeerStatus.Disabled,
+          allowedIps: ["0.0.0.0/32"],
+          endpoint: null,
+          traffic: { received: 0, sent: 0 },
+          online: false,
+          protocol: fixture.protocol,
+        },
+      ],
+    });
+  });
+
+  // Тестирование возврата отключенного peer'а при пустом dump
+  it("reports a config-disabled peer that has no entry in the live dump", async () => {
+    const connection = createAmneziaConnectionMock({
+      wgConfig: `[Interface]
+Address = 10.8.1.1/24
+
+[Peer]
+PublicKey = disabled-only-config
+AllowedIPs = 0.0.0.0/32
+`,
+      wgDump: "",
+      clientsTable: [
+        {
+          clientId: "disabled-only-config",
+          userData: { clientName: "ghost" },
+        },
+      ],
+    });
+    const { service } = createSubject(connection);
+
+    const clients = await service.getClients();
+
+    expect(clients).toEqual([
+      {
+        username: "ghost",
+        peers: [
+          expect.objectContaining({
+            id: "disabled-only-config",
+            status: PeerStatus.Disabled,
+            allowedIps: ["0.0.0.0/32"],
+            endpoint: null,
+            online: false,
+            traffic: { received: 0, sent: 0 },
+            expiresAt: null,
+            protocol: fixture.protocol,
+          }),
+        ],
+      },
+    ]);
+  });
+
+  // Тестирование приоритета AllowedIPs из конфига над (none) в dump
+  it("uses config AllowedIPs when the dump shows (none)", async () => {
+    const connection = createAmneziaConnectionMock({
+      wgConfig: `[Interface]
+Address = 10.8.1.1/24
+
+[Peer]
+PublicKey = active-with-confused-dump
+AllowedIPs = 10.8.1.7/32
+`,
+      wgDump:
+        "active-with-confused-dump\tpsk\t198.51.100.10:51820\t(none)\t0\t100\t200\t25",
+      clientsTable: [
+        {
+          clientId: "active-with-confused-dump",
+          userData: { clientName: "alive" },
+        },
+      ],
+    });
+    const { service } = createSubject(connection);
+
+    const clients = await service.getClients();
+
+    expect(clients[0]?.peers[0]).toMatchObject({
+      id: "active-with-confused-dump",
+      status: PeerStatus.Active,
+      allowedIps: ["10.8.1.7/32"],
+      traffic: { received: 100, sent: 200 },
+      protocol: fixture.protocol,
+    });
+  });
+
+  // Тестирование игнорирования лишних peer'ов, отсутствующих в конфиге
+  it("ignores dump-only peers that are absent from the WireGuard config", async () => {
+    const connection = createAmneziaConnectionMock({
+      wgConfig: `[Interface]
+Address = 10.8.1.1/24
+
+[Peer]
+PublicKey = in-config
+AllowedIPs = 10.8.1.2/32
+`,
+      wgDump: [
+        "in-config\tpsk\t198.51.100.10:51820\t10.8.1.2/32\t0\t1\t2\t25",
+        "stale-only-in-dump\tpsk\t198.51.100.10:51820\t10.8.1.9/32\t0\t3\t4\t25",
+      ].join("\n"),
+      clientsTable: [
+        {
+          clientId: "in-config",
+          userData: { clientName: "kept" },
+        },
+      ],
+    });
+    const { service } = createSubject(connection);
+
+    const clients = await service.getClients();
+
+    expect(clients).toHaveLength(1);
+    expect(clients[0]?.peers).toHaveLength(1);
+    expect(clients[0]?.peers[0]?.id).toBe("in-config");
+  });
+
   // Тестирование создания клиента и конфигурации vpn://
   it("creates a client and returns an importable VPN config", async () => {
     const { service, connection } = createSubject();
