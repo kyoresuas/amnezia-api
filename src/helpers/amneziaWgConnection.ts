@@ -125,7 +125,7 @@ export class AmneziaWgConnection implements IAmneziaConnection {
     if (!AppContract.AmneziaWG.INTERFACE) return;
 
     await this.run(
-      `wg syncconf ${AppContract.AmneziaWG.INTERFACE} <(wg-quick strip ${AppContract.AmneziaWG.PATHS.WG_CONF})`,
+      `bash -c 'wg syncconf ${AppContract.AmneziaWG.INTERFACE} <(wg-quick strip ${AppContract.AmneziaWG.PATHS.WG_CONF})'`,
     );
   }
 

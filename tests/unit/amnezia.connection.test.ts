@@ -94,4 +94,20 @@ describe.each(connectionFixtures)("$name", (fixture) => {
       JSON.stringify(table),
     );
   });
+
+  // Тестирование выполнения syncconf через bash для поддержки process substitution
+  it("runs syncconf via bash for process substitution compatibility", async () => {
+    const connection = fixture.createConnection();
+    const run = vi
+      .spyOn(connection, "run")
+      .mockResolvedValue({ stdout: "", stderr: "" });
+
+    await connection.syncWgConfig();
+
+    expect(run).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^bash -c '(?:wg|awg) syncconf .+<[(](?:wg|awg)-quick strip /,
+      ),
+    );
+  });
 });

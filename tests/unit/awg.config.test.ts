@@ -1,8 +1,11 @@
 import {
   readAwgParam,
   parseAwgParams,
+  parseWgDumpStats,
   resolveAwgVersion,
   isAwgToggleEnabled,
+  parseWgConfigPeers,
+  allocateNextClientIp,
   dropEmptyConfigLines,
 } from "@/helpers/awgConfig";
 import { AwgVersion } from "@/types/amnezia";
@@ -122,5 +125,44 @@ describe("awgConfig", () => {
     const config = "[Interface]\nJc = 3\nI2 = \nRandomTrailers =\nS1 = 15\n";
 
     expect(dropEmptyConfigLines(config)).toBe("[Interface]\nJc = 3\nS1 = 15\n");
+  });
+
+  // Тестирование разбора peer'ов из конфига и runtime-статистики из dump
+  it("parses peers from config and runtime stats from dump", () => {
+    const peers = parseWgConfigPeers(AMNEZIA_WG3_CONFIG_FIXTURE);
+    const stats = parseWgDumpStats(
+      [
+        "server-priv\tserver-pub\t51820\toff",
+        "active-id\tpsk\t198.51.100.10:51820\t10.8.1.2/32\t1700000000000000000\t128\t256\t25",
+        "disabled-id\tpsk\t(none)\t(none)\t0\t0\t0\toff",
+      ].join("\n"),
+    );
+
+    expect(peers).toEqual([
+      { id: "active-id", allowedIps: ["10.8.1.2/32"] },
+      { id: "disabled-id", allowedIps: ["0.0.0.0/32"] },
+    ]);
+    expect(stats.get("active-id")).toEqual({
+      endpoint: "198.51.100.10:51820",
+      lastHandshake: 1_700_000_000,
+      received: 128,
+      sent: 256,
+    });
+    expect(stats.get("disabled-id")).toEqual({
+      endpoint: null,
+      lastHandshake: 0,
+      received: 0,
+      sent: 0,
+    });
+  });
+
+  // Тестирование выделения IP без коллизии с адресом сервера и отключёнными клиентами
+  it("allocates a free IP skipping the server address and disabled clients", () => {
+    const ip = allocateNextClientIp(AMNEZIA_WG3_CONFIG_FIXTURE, [
+      { clientId: "active-id", userData: { allowedIp: "10.8.1.2" } },
+      { clientId: "disabled-id", userData: { allowedIp: "10.8.1.3" } },
+    ]);
+
+    expect(ip).toBe("10.8.1.4");
   });
 });

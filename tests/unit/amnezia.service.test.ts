@@ -262,10 +262,12 @@ AllowedIPs = 10.8.1.2/32
     expect(connection.state.wgConfig).toContain(
       "PublicKey = generated-client-id",
     );
+    expect(connection.state.wgConfig).toContain("AllowedIPs = 10.8.1.4/32");
     expect(connection.state.clientsTable.at(-1)).toMatchObject({
       clientId: "generated-client-id",
       userData: {
         clientName: "charlie",
+        allowedIp: "10.8.1.4",
         expiresAt: 4_102_444_800,
       },
     });
@@ -336,6 +338,10 @@ AllowedIPs = 10.8.1.2/32
     expect(connection.state.wgConfig).toMatch(
       /PublicKey = active-id\nAllowedIPs = 0\.0\.0\.0\/32/,
     );
+    expect(connection.spies.syncWgConfig).toHaveBeenCalledOnce();
+
+    // Повторный вызов не должен повторно отключать уже заблокированного клиента
+    await expect(service.disableExpiredClients()).resolves.toBe(0);
     expect(connection.spies.syncWgConfig).toHaveBeenCalledOnce();
   });
 
@@ -504,5 +510,76 @@ describe("AmneziaWg3Service", () => {
 
     expect(awg).toMatchObject({ S3: "20", S4: "23" });
     expect(lastConfig.config as string).toContain("I1 = <r 2><b 0x8580");
+  });
+});
+
+/**
+ * Тестирование клиентских конфигов AmneziaWG 1.0 / 1.5
+ */
+describe("AmneziaWgService", () => {
+  // Тестирование поддержки I1–I5 (AmneziaWG 1.5) в контейнере amnezia-awg
+  it("passes special junk parameters and version 1.5 when present in wg0.conf", async () => {
+    const connection = createAmneziaConnectionMock({
+      wgConfig: `[Interface]
+Address = 10.8.1.1/24
+ListenPort = 51820
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 20
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+# I1 = <r 2><b 0x8580>
+`,
+      clientsTable: [],
+    });
+    const service = new AmneziaWgService(connection.connection);
+
+    const { config } = await service.createClient("charlie");
+    const { awg, lastConfig } = readAwgContainer(config);
+    const clientConfig = lastConfig.config as string;
+
+    expect(awg).toMatchObject({
+      protocol_version: AwgVersion.V1_5,
+      I1: "<r 2><b 0x8580>",
+      I2: "",
+    });
+    expect(lastConfig.I1).toBe("<r 2><b 0x8580>");
+    expect(lastConfig.I2).toBeUndefined();
+    expect(clientConfig).toContain("I1 = <r 2><b 0x8580>");
+    expect(clientConfig).not.toMatch(/^I2 =/m);
+  });
+
+  // Тестирование чистого AmneziaWG 1.0 без I1–I5
+  it("omits protocol_version and empty special junk for AmneziaWG 1.0", async () => {
+    const connection = createAmneziaConnectionMock({
+      wgConfig: `[Interface]
+Address = 10.8.1.1/24
+ListenPort = 51820
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 20
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+`,
+      clientsTable: [],
+    });
+    const service = new AmneziaWgService(connection.connection);
+
+    const { config } = await service.createClient("charlie");
+    const { awg, lastConfig } = readAwgContainer(config);
+    const clientConfig = lastConfig.config as string;
+
+    expect(awg.protocol_version).toBeUndefined();
+    expect(lastConfig.I1).toBeUndefined();
+    expect(clientConfig).not.toMatch(/^I1 =/m);
+    expect(clientConfig).not.toMatch(/^\s*\S+\s*=\s*$/m);
   });
 });

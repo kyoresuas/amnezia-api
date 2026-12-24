@@ -3,8 +3,11 @@ import {
   AwgVersion,
   WgConfigPeer,
   WgDumpPeerStats,
+  ClientTableEntry,
 } from "@/types/amnezia";
+import { APIError } from "@/utils/APIError";
 import { AppContract } from "@/contracts/app";
+import { ClientErrorCode } from "@/types/shared";
 
 // Базовые параметры обфускации, общие для всех версий AmneziaWG
 const BASE_KEYS: readonly string[] = ["Jc", "Jmin", "Jmax", "S1", "S2"];
@@ -207,4 +210,57 @@ export const parseWgDumpStats = (
   }
 
   return stats;
+};
+
+/**
+ * Выбрать первый свободный IP-адрес в подсети с учётом адреса сервера и отключённых клиентов
+ */
+export const allocateNextClientIp = (
+  config: string,
+  clientsTable: ClientTableEntry[],
+): string => {
+  const used = new Set<number>();
+
+  // Извлекаем префикс подсети и адрес самого интерфейса сервера
+  const addressMatch = /Address\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)\.(\d+)/i.exec(
+    config,
+  );
+  const prefix = addressMatch?.[1] || "10.8.1";
+
+  if (addressMatch?.[2]) {
+    used.add(Number(addressMatch[2]));
+  }
+
+  // Резервируем IP активных peer'ов из конфига в этой же подсети
+  const escapedPrefix = prefix.replace(/\./g, "\\.");
+  const peerIpPattern = new RegExp(
+    `AllowedIPs\\s*=\\s*[^\\n]*\\b${escapedPrefix}\\.(\\d+)\\s*/32`,
+    "gi",
+  );
+
+  for (const match of config.matchAll(peerIpPattern)) {
+    used.add(Number(match[1]));
+  }
+
+  // Резервируем сохранённые IP клиентов из clientsTable (включая отключённых)
+  const savedIpPattern = new RegExp(`^${escapedPrefix}\\.(\\d+)(?:/\\d+)?$`);
+
+  for (const entry of clientsTable) {
+    const savedIp = entry?.userData?.allowedIp?.trim();
+    const match = savedIp ? savedIpPattern.exec(savedIp) : null;
+    if (match?.[1]) {
+      used.add(Number(match[1]));
+    }
+  }
+
+  // Находим первый свободный IP
+  for (let host = 1; host <= 254; host++) {
+    if (!used.has(host)) {
+      return `${prefix}.${host}`;
+    }
+  }
+
+  throw new APIError(ClientErrorCode.CONFLICT, {
+    msg: "swagger.errors.NO_FREE_IP",
+  });
 };

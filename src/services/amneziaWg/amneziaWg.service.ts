@@ -4,14 +4,26 @@ import {
   ClientRecord,
   CreateClientResult,
 } from "@/types/clients";
+import {
+  AwgVersion,
+  ClientTableEntry,
+  IAmneziaConnection,
+} from "@/types/amnezia";
+import {
+  parseAwgParams,
+  parseWgDumpStats,
+  resolveAwgVersion,
+  parseWgConfigPeers,
+  allocateNextClientIp,
+  dropEmptyConfigLines,
+  AWG_SPECIAL_JUNK_KEYS,
+} from "@/helpers/awgConfig";
 import { APIError } from "@/utils/APIError";
 import appConfig from "@/constants/appConfig";
 import { AppContract } from "@/contracts/app";
 import { AmneziaBackupData } from "@/types/server";
 import { Protocol, ClientErrorCode } from "@/types/shared";
 import { encodeVpnConfig } from "@/helpers/encodeVpnConfig";
-import { ClientTableEntry, IAmneziaConnection } from "@/types/amnezia";
-import { parseWgDumpStats, parseWgConfigPeers } from "@/helpers/awgConfig";
 
 /**
  * Сервис для работы с AmneziaWG
@@ -19,7 +31,7 @@ import { parseWgDumpStats, parseWgConfigPeers } from "@/helpers/awgConfig";
 export class AmneziaWgService {
   static key = "amneziaWgService";
 
-  // Шаблон клиентского конфига AmneziaWG
+  // Шаблон клиентского конфига AmneziaWG (1.0 / 1.5)
   private static readonly AMNEZIAWG_CLIENT_TEMPLATE =
     `[Interface]\n` +
     `Address = $CLIENT_ADDRESS/32\n` +
@@ -33,13 +45,36 @@ export class AmneziaWgService {
     `H1 = $H1\n` +
     `H2 = $H2\n` +
     `H3 = $H3\n` +
-    `H4 = $H4\n\n` +
+    `H4 = $H4\n` +
+    `I1 = $I1\n` +
+    `I2 = $I2\n` +
+    `I3 = $I3\n` +
+    `I4 = $I4\n` +
+    `I5 = $I5\n\n` +
     `[Peer]\n` +
     `PublicKey = $SERVER_PUBLIC_KEY\n` +
     `PresharedKey = $PRESHARED_KEY\n` +
     `AllowedIPs = 0.0.0.0/0, ::/0\n` +
     `$ENDPOINT_LINE` +
     `PersistentKeepalive = $KEEPALIVE\n`;
+
+  // Плейсхолдеры параметров AmneziaWG (1.0 / 1.5) в шаблоне
+  private static readonly PARAM_PLACEHOLDERS: Record<string, string> = {
+    Jc: "$JC",
+    Jmin: "$JMIN",
+    Jmax: "$JMAX",
+    S1: "$S1",
+    S2: "$S2",
+    H1: "$H1",
+    H2: "$H2",
+    H3: "$H3",
+    H4: "$H4",
+    I1: "$I1",
+    I2: "$I2",
+    I3: "$I3",
+    I4: "$I4",
+    I5: "$I5",
+  };
 
   constructor(private amneziaWg: IAmneziaConnection) {}
 
@@ -287,38 +322,14 @@ export class AmneziaWgService {
       await this.amneziaWg.run(`echo '${clientPrivateKey}' | wg pubkey`)
     ).stdout.trim();
 
-    // Считать конфиг
-    const config = await this.amneziaWg.readWgConfig();
+    // Считать конфиг и таблицу клиентов
+    const [config, table] = await Promise.all([
+      this.amneziaWg.readWgConfig(),
+      this.amneziaWg.readClientsTable(),
+    ]);
 
-    // Выбор свободного IP
-    const assignedIp = (() => {
-      const used = new Set<number>();
-
-      // Префикс
-      const prefix =
-        /Address\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)\.\d+/i.exec(config)?.[1] ||
-        "10.8.1";
-
-      // Получаем используемые IP
-      const matches = config.matchAll(
-        /AllowedIPs\s*=\s*[0-9]+\.[0-9]+\.[0-9]+\.([0-9]+)\s*\/32/gi,
-      );
-
-      for (const match of matches) {
-        used.add(Number(match[1]));
-      }
-
-      // Находим первый свободный IP
-      for (let host = 1; host <= 254; host++) {
-        if (!used.has(host)) {
-          return `${prefix}.${host}`;
-        }
-      }
-
-      throw new APIError(ClientErrorCode.CONFLICT, {
-        msg: "swagger.errors.NO_FREE_IP",
-      });
-    })();
+    // Выбор свободного IP с учётом адреса сервера и отключённых клиентов
+    const assignedIp = allocateNextClientIp(config, table);
 
     // Считать PSK
     const psk = (
@@ -337,9 +348,6 @@ export class AmneziaWgService {
 
     await this.amneziaWg.writeWgConfig(newConfig);
     await this.amneziaWg.syncWgConfig();
-
-    // Добавляем клиента в clientsTable
-    const table = await this.amneziaWg.readClientsTable();
 
     // Добавляем дату создания
     const creationDate = new Date().toString();
@@ -376,43 +384,27 @@ export class AmneziaWgService {
     const mtu = AppContract.AmneziaWG.DEFAULTS.MTU;
     const keepAlive = AppContract.AmneziaWG.DEFAULTS.KEEPALIVE;
 
-    // Параметры AWG
-    const getVal = (key: string) =>
-      config.match(new RegExp(`^\\s*${key}\\s*=\\s*([^\\s]+)`, "mi"))?.[1] ||
-      "";
-
-    const awgParams = {
-      Jc: getVal("Jc"),
-      Jmin: getVal("Jmin"),
-      Jmax: getVal("Jmax"),
-      S1: getVal("S1"),
-      S2: getVal("S2"),
-      H1: getVal("H1"),
-      H2: getVal("H2"),
-      H3: getVal("H3"),
-      H4: getVal("H4"),
-    } as const;
+    // Параметры AWG из серверного конфига (поддерживаются 1.0 и 1.5 с I1–I5)
+    const parsedParams = parseAwgParams(config);
+    const awgParams = Object.fromEntries(
+      Object.keys(AmneziaWgService.PARAM_PLACEHOLDERS).map((key) => [
+        key,
+        parsedParams[key] ?? "",
+      ]),
+    );
+    const protocolVersion = resolveAwgVersion(awgParams);
 
     const primaryDns = AppContract.DNS.PRIMARY;
     const secondaryDns = AppContract.DNS.SECONDARY;
 
     // Текстовый конфиг
-    const configText = AmneziaWgService.AMNEZIAWG_CLIENT_TEMPLATE.replace(
+    let configText = AmneziaWgService.AMNEZIAWG_CLIENT_TEMPLATE.replace(
       /\$CLIENT_ADDRESS/g,
       assignedIp,
     )
       .replace(/\$PRIMARY_DNS/g, primaryDns)
       .replace(/\$SECONDARY_DNS/g, secondaryDns)
       .replace(/\$CLIENT_PRIVATE_KEY/g, clientPrivateKey)
-      .replace(/\$JC/g, awgParams.Jc)
-      .replace(/\$JMIN/g, awgParams.Jmin)
-      .replace(/\$JMAX/g, awgParams.Jmax)
-      .replace(/\$S1/g, awgParams.S1)
-      .replace(/\$S2/g, awgParams.S2)
-      .replace(/\$H1/g, awgParams.H1)
-      .replace(/\$H2/g, awgParams.H2)
-      .replace(/\$H3/g, awgParams.H3)
-      .replace(/\$H4/g, awgParams.H4)
       .replace(/\$SERVER_PUBLIC_KEY/g, serverPublicKey)
       .replace(/\$PRESHARED_KEY/g, psk)
       .replace(
@@ -423,9 +415,30 @@ export class AmneziaWgService {
       )
       .replace(/\$KEEPALIVE/g, String(keepAlive));
 
+    // Подставляем параметры AWG
+    for (const [key, placeholder] of Object.entries(
+      AmneziaWgService.PARAM_PLACEHOLDERS,
+    )) {
+      configText = configText.replaceAll(placeholder, () => awgParams[key]);
+    }
+
+    configText = dropEmptyConfigLines(configText);
+
+    // В клиентском last_config храним только непустые параметры
+    const clientJsonParams = Object.fromEntries(
+      Object.entries(awgParams).filter(([, value]) => Boolean(value)),
+    );
+
+    // В серверном блоке awg клиент Amnezia хранит I1–I5 даже пустыми
+    const serverJsonParams = Object.fromEntries(
+      Object.keys(AmneziaWgService.PARAM_PLACEHOLDERS)
+        .filter((key) => awgParams[key] || AWG_SPECIAL_JUNK_KEYS.includes(key))
+        .map((key) => [key, awgParams[key]]),
+    );
+
     // Последний конфиг
     const lastConfig = {
-      ...awgParams,
+      ...clientJsonParams,
       allowed_ips: ["0.0.0.0/0", "::/0"],
       clientId: clientId,
       client_ip: `${assignedIp}`,
@@ -441,8 +454,11 @@ export class AmneziaWgService {
     } as Record<string, unknown>;
 
     // AWG
-    const awg = {
-      ...awgParams,
+    const awg: Record<string, unknown> = {
+      ...serverJsonParams,
+      ...(protocolVersion === AwgVersion.V1_5
+        ? { protocol_version: AwgVersion.V1_5 }
+        : {}),
       last_config: JSON.stringify(lastConfig, null, 2),
       port: String(listenPort || ""),
       transport_proto: AppContract.AmneziaWG.DEFAULTS.TRANSPORT,
@@ -635,6 +651,7 @@ export class AmneziaWgService {
     const config = await this.amneziaWg.readWgConfig();
     let updatedConfig = config;
     let updatedTable = false;
+    let disabledCount = 0;
 
     if (config) {
       for (const entry of expired) {
@@ -643,12 +660,9 @@ export class AmneziaWgService {
 
         const userData = entry.userData ?? {};
         const currentAllowedIps = this.getPeerAllowedIps(config, clientId);
+        if (!currentAllowedIps || currentAllowedIps === "0.0.0.0/32") continue;
 
-        if (
-          !userData.allowedIp &&
-          currentAllowedIps &&
-          currentAllowedIps !== "0.0.0.0/32"
-        ) {
+        if (!userData.allowedIp) {
           const firstIp = currentAllowedIps.split(",")[0].trim();
           userData.allowedIp = firstIp.includes("/")
             ? firstIp.split("/")[0]
@@ -657,11 +671,16 @@ export class AmneziaWgService {
           updatedTable = true;
         }
 
-        updatedConfig = this.updatePeerAllowedIps(
+        const nextConfig = this.updatePeerAllowedIps(
           updatedConfig,
           clientId,
           "0.0.0.0/32",
         );
+
+        if (nextConfig !== updatedConfig) {
+          updatedConfig = nextConfig;
+          disabledCount += 1;
+        }
       }
     }
 
@@ -674,6 +693,6 @@ export class AmneziaWgService {
       await this.amneziaWg.syncWgConfig();
     }
 
-    return expired.length;
+    return disabledCount;
   }
 }

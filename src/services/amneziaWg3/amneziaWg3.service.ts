@@ -14,6 +14,7 @@ import {
   parseWgDumpStats,
   resolveAwgVersion,
   parseWgConfigPeers,
+  allocateNextClientIp,
   dropEmptyConfigLines,
   AWG_SPECIAL_JUNK_KEYS,
 } from "@/helpers/awgConfig";
@@ -347,38 +348,14 @@ export class AmneziaWg3Service {
       await this.amneziaWg3.run(`echo '${clientPrivateKey}' | awg pubkey`)
     ).stdout.trim();
 
-    // Считать конфиг
-    const config = await this.amneziaWg3.readWgConfig();
+    // Считать конфиг и таблицу клиентов
+    const [config, table] = await Promise.all([
+      this.amneziaWg3.readWgConfig(),
+      this.amneziaWg3.readClientsTable(),
+    ]);
 
-    // Выбор свободного IP
-    const assignedIp = (() => {
-      const used = new Set<number>();
-
-      // Префикс
-      const prefix =
-        /Address\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)\.\d+/i.exec(config)?.[1] ||
-        "10.8.1";
-
-      // Получаем используемые IP
-      const matches = config.matchAll(
-        /AllowedIPs\s*=\s*[0-9]+\.[0-9]+\.[0-9]+\.([0-9]+)\s*\/32/gi,
-      );
-
-      for (const match of matches) {
-        used.add(Number(match[1]));
-      }
-
-      // Находим первый свободный IP
-      for (let host = 1; host <= 254; host++) {
-        if (!used.has(host)) {
-          return `${prefix}.${host}`;
-        }
-      }
-
-      throw new APIError(ClientErrorCode.CONFLICT, {
-        msg: "swagger.errors.NO_FREE_IP",
-      });
-    })();
+    // Выбор свободного IP с учётом адреса сервера и отключённых клиентов
+    const assignedIp = allocateNextClientIp(config, table);
 
     // Считать PSK
     const psk = (
@@ -397,9 +374,6 @@ export class AmneziaWg3Service {
 
     await this.amneziaWg3.writeWgConfig(newConfig);
     await this.amneziaWg3.syncWgConfig();
-
-    // Добавляем клиента в clientsTable
-    const table = await this.amneziaWg3.readClientsTable();
 
     // Добавляем дату создания
     const creationDate = new Date().toString();
@@ -487,7 +461,14 @@ export class AmneziaWg3Service {
 
     configText = dropEmptyConfigLines(configText);
 
-    // Параметры для JSON: клиент Amnezia хранит пустые I1–I5
+    // В клиентском last_config храним только непустые параметры
+    const clientJsonParams = Object.fromEntries(
+      Object.keys(AmneziaWg3Service.PARAM_PLACEHOLDERS)
+        .filter((key) => Boolean(awgParams[key]))
+        .map((key) => [key, awgParams[key]]),
+    );
+
+    // В серверном блоке awg клиент Amnezia хранит пустые I1–I5
     // и опускает остальные незаданные параметры
     const jsonParams = Object.fromEntries(
       Object.keys(AmneziaWg3Service.PARAM_PLACEHOLDERS)
@@ -497,7 +478,7 @@ export class AmneziaWg3Service {
 
     // Последний конфиг
     const lastConfig = {
-      ...jsonParams,
+      ...clientJsonParams,
       allowed_ips: ["0.0.0.0/0", "::/0"],
       clientId: clientId,
       client_ip: `${assignedIp}`,
@@ -712,6 +693,7 @@ export class AmneziaWg3Service {
     const config = await this.amneziaWg3.readWgConfig();
     let updatedConfig = config;
     let updatedTable = false;
+    let disabledCount = 0;
 
     if (config) {
       for (const entry of expired) {
@@ -720,12 +702,9 @@ export class AmneziaWg3Service {
 
         const userData = entry.userData ?? {};
         const currentAllowedIps = this.getPeerAllowedIps(config, clientId);
+        if (!currentAllowedIps || currentAllowedIps === "0.0.0.0/32") continue;
 
-        if (
-          !userData.allowedIp &&
-          currentAllowedIps &&
-          currentAllowedIps !== "0.0.0.0/32"
-        ) {
+        if (!userData.allowedIp) {
           const firstIp = currentAllowedIps.split(",")[0].trim();
           userData.allowedIp = firstIp.includes("/")
             ? firstIp.split("/")[0]
@@ -734,11 +713,16 @@ export class AmneziaWg3Service {
           updatedTable = true;
         }
 
-        updatedConfig = this.updatePeerAllowedIps(
+        const nextConfig = this.updatePeerAllowedIps(
           updatedConfig,
           clientId,
           "0.0.0.0/32",
         );
+
+        if (nextConfig !== updatedConfig) {
+          updatedConfig = nextConfig;
+          disabledCount += 1;
+        }
       }
     }
 
@@ -751,6 +735,6 @@ export class AmneziaWg3Service {
       await this.amneziaWg3.syncWgConfig();
     }
 
-    return expired.length;
+    return disabledCount;
   }
 }

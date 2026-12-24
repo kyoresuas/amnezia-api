@@ -86,7 +86,7 @@ export class AmneziaWg3Connection implements IAmneziaConnection {
   }
 
   /**
-   * Прочитать wg0.conf
+   * Прочитать awg0.conf
    */
   async readWgConfig(): Promise<string> {
     const { stdout } = await this.run(
@@ -97,7 +97,7 @@ export class AmneziaWg3Connection implements IAmneziaConnection {
   }
 
   /**
-   * Записать wg0.conf
+   * Записать awg0.conf
    */
   async writeWgConfig(content: string): Promise<void> {
     await this.run(
@@ -106,7 +106,7 @@ export class AmneziaWg3Connection implements IAmneziaConnection {
   }
 
   /**
-   * Получить dump wg
+   * Получить dump awg
    */
   async getWgDump(): Promise<string> {
     if (!AppContract.AmneziaWG3.INTERFACE) return "";
@@ -119,13 +119,13 @@ export class AmneziaWg3Connection implements IAmneziaConnection {
   }
 
   /**
-   * Применить конфигурацию wg
+   * Применить конфигурацию awg
    */
   async syncWgConfig(): Promise<void> {
     if (!AppContract.AmneziaWG3.INTERFACE) return;
 
     await this.run(
-      `awg syncconf ${AppContract.AmneziaWG3.INTERFACE} <(awg-quick strip ${AppContract.AmneziaWG3.PATHS.WG_CONF})`,
+      `bash -c 'awg syncconf ${AppContract.AmneziaWG3.INTERFACE} <(awg-quick strip ${AppContract.AmneziaWG3.PATHS.WG_CONF})'`,
     );
   }
 
