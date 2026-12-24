@@ -12,23 +12,49 @@ export interface IXrayConnection {
 
 export type XrayClientEntry = {
   id?: string;
+  email?: string;
   flow?: string;
   username?: string;
   expiresAt?: number | null;
 };
 
+export type XrayRealitySettings = {
+  dest?: string;
+  privateKey?: string;
+  serverName?: string;
+  serverNames?: string[];
+  shortIds?: string[];
+  fingerprint?: string;
+};
+
+export type XrayTlsSettings = {
+  serverName?: string;
+  alpn?: string[];
+  fingerprint?: string;
+  certificates?: {
+    certificateFile?: string;
+    keyFile?: string;
+  }[];
+};
+
+export type XrayStreamSettings = {
+  network?: string;
+  security?: string;
+  realitySettings?: XrayRealitySettings;
+  tlsSettings?: XrayTlsSettings;
+  xhttpSettings?: Record<string, unknown>;
+  kcpSettings?: Record<string, unknown>;
+};
+
 export type XrayInbound = {
   port?: number;
+  protocol?: string;
+  tag?: string;
   settings?: {
     clients?: XrayClientEntry[];
     clientsDisabled?: XrayClientEntry[];
   };
-  streamSettings?: {
-    realitySettings?: {
-      serverName?: string;
-      serverNames?: string[];
-    };
-  };
+  streamSettings?: XrayStreamSettings;
 };
 
 export type XrayServerConfig = {

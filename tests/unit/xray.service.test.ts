@@ -105,17 +105,161 @@ describe("XrayService", () => {
     ).toEqual([
       {
         id: result.id,
+        email: result.id,
         flow: "xtls-rprx-vision",
         username: "alice",
         expiresAt: 4_102_444_800,
       },
     ]);
-    expect(decodeVpnConfig(result.config)).toMatchObject({
+
+    const decoded = decodeVpnConfig(result.config) as unknown as {
+      defaultContainer: string;
+      hostName: string;
+      description: string;
+      containers: {
+        xray: {
+          port: string;
+          site: string;
+          transport_proto: string;
+          last_config: string;
+        };
+      }[];
+    };
+
+    expect(decoded).toMatchObject({
       defaultContainer: AppContract.Xray.DOCKER_CONTAINER,
       hostName: "127.0.0.1",
       description: "alice | Xray",
     });
+    expect(decoded.containers[0].xray).toMatchObject({
+      port: "443",
+      site: "example.com",
+      transport_proto: "tcp",
+    });
     expect(connection.spies.restartContainer).toHaveBeenCalledOnce();
+  });
+
+  // Тестирование создания клиента для XHTTP + REALITY без flow
+  it("creates an XHTTP client without flow and skips REALITY keys for TLS", async () => {
+    const xhttpConnection = createXrayConnectionMock({
+      inbounds: [
+        { protocol: "dokodemo-door", tag: "api", port: 10085 },
+        {
+          protocol: "vless",
+          port: 443,
+          settings: { clients: [], clientsDisabled: [] },
+          streamSettings: {
+            network: "xhttp",
+            security: "reality",
+            realitySettings: {
+              dest: "www.apple.com:443",
+              serverNames: ["www.apple.com"],
+            },
+            xhttpSettings: {
+              host: "www.googletagmanager.com",
+              path: "/",
+              mode: "stream-one",
+            },
+          },
+        },
+      ],
+    });
+    const { service: xhttpService } = createSubject(xhttpConnection);
+
+    const xhttpResult = await xhttpService.createClient("bob");
+    const writtenXhttpClients =
+      xhttpConnection.getWrittenConfig()?.inbounds?.[1]?.settings?.clients;
+
+    expect(writtenXhttpClients).toEqual([
+      {
+        id: xhttpResult.id,
+        email: xhttpResult.id,
+        username: "bob",
+        expiresAt: null,
+      },
+    ]);
+
+    const pin = "ab".repeat(32);
+    const tlsConnection = createXrayConnectionMock(
+      {
+        inbounds: [
+          {
+            protocol: "vless",
+            port: 8443,
+            settings: { clients: [], clientsDisabled: [] },
+            streamSettings: {
+              network: "tcp",
+              security: "tls",
+              tlsSettings: {
+                serverName: "vpn.example.com",
+                alpn: ["h2"],
+              },
+            },
+          },
+        ],
+      },
+      {
+        files: {
+          [AppContract.Xray.PATHS.PUBLIC_KEY]: "",
+          [AppContract.Xray.PATHS.SHORT_ID]: "",
+        },
+      },
+    );
+    tlsConnection.spies.run.mockResolvedValueOnce({
+      stdout: `sha256 Fingerprint=${pin.match(/.{2}/g)!.join(":")}\n`,
+      stderr: "",
+    });
+    const { service: tlsService } = createSubject(tlsConnection);
+
+    const tlsResult = await tlsService.createClient("carol");
+    const decoded = decodeVpnConfig(tlsResult.config) as unknown as {
+      containers: { xray: { port: string; last_config: string } }[];
+    };
+    const nativeConfig = JSON.parse(decoded.containers[0].xray.last_config);
+
+    expect(decoded.containers[0].xray.port).toBe("8443");
+    expect(nativeConfig.outbounds[0].streamSettings).toMatchObject({
+      network: "tcp",
+      security: "tls",
+      tlsSettings: {
+        serverName: "vpn.example.com",
+        alpn: ["h2"],
+        fingerprint: "firefox",
+        pinnedPeerCertSha256: pin,
+      },
+    });
+  });
+
+  // Тестирование сопоставления статистики трафика по полю email
+  it("matches traffic statistics by client email when present", async () => {
+    const connection = createXrayConnectionMock(
+      createXrayServerConfigFixture({
+        clients: [
+          {
+            id: "active-id",
+            email: "alice@vpn",
+            username: "alice",
+          },
+        ],
+        clientsDisabled: [],
+      }),
+      {
+        trafficStats: {
+          stat: [
+            { name: "user>>>alice@vpn>>>traffic>>>uplink", value: "512" },
+            { name: "user>>>alice@vpn>>>traffic>>>downlink", value: "1024" },
+          ],
+        },
+      },
+    );
+    const { service } = createSubject(connection);
+
+    const clients = await service.getClients();
+
+    expect(clients[0]?.peers[0]?.traffic).toEqual({
+      received: 1024,
+      sent: 512,
+    });
   });
 
   // Тестирование отключения и повторного включения клиента

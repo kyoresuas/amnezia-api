@@ -3,6 +3,12 @@ import {
   XrayClientEntry,
   XrayServerConfig,
 } from "@/types/xray";
+import {
+  buildXrayClientConfig,
+  findVlessInboundIndex,
+  parseTlsCertFingerprint,
+  resolveXrayInboundParams,
+} from "@/helpers/xrayConfig";
 import { randomUUID } from "crypto";
 import { APIError } from "@/utils/APIError";
 import appConfig from "@/constants/appConfig";
@@ -19,54 +25,6 @@ import { Protocol, ClientErrorCode, ServerErrorCode } from "@/types/shared";
  */
 export class XrayService {
   static key = "xrayService";
-
-  // Шаблон клиентского конфига Xray
-  private static readonly XRAY_CLIENT_TEMPLATE = `{
-    "log": {
-      "loglevel": "error"
-    },
-    "inbounds": [
-      {
-        "listen": "127.0.0.1",
-        "port": 10808,
-        "protocol": "socks",
-        "settings": {
-          "udp": true
-        }
-      }
-    ],
-    "outbounds": [
-      {
-        "protocol": "vless",
-        "settings": {
-          "vnext": [
-            {
-              "address": "$SERVER_IP_ADDRESS",
-              "port": $XRAY_SERVER_PORT,
-              "users": [
-                {
-                  "id": "$XRAY_CLIENT_ID",
-                  "flow": "xtls-rprx-vision",
-                  "encryption": "none"
-                }
-              ]
-            }
-          ]
-        },
-        "streamSettings": {
-          "network": "tcp",
-          "security": "reality",
-          "realitySettings": {
-            "fingerprint": "chrome",
-            "serverName": "$XRAY_SITE_NAME",
-            "publicKey": "$XRAY_PUBLIC_KEY",
-            "shortId": "$XRAY_SHORT_ID",
-            "spiderX": ""
-          }
-        }
-      }
-    ]
-  }`;
 
   constructor(private xray: IXrayConnection) {}
 
@@ -183,12 +141,13 @@ export class XrayService {
       ? serverConfig.inbounds
       : [];
 
-    if (!inbounds.length) return [];
+    const inboundIndex = findVlessInboundIndex(inbounds);
+    if (inboundIndex < 0) return [];
 
-    // Первая входная точка
-    const inbound = inbounds[0];
+    // Основная VLESS входная точка
+    const inbound = inbounds[inboundIndex];
 
-    // Клиенты внутри первой входной точки
+    // Клиенты внутри входной точки
     const clients = Array.isArray(inbound?.settings?.clients)
       ? inbound.settings?.clients
       : [];
@@ -212,8 +171,9 @@ export class XrayService {
           typeof client.expiresAt === "number" ? client.expiresAt : null;
         const status = PeerStatus.Active;
 
-        // Статистика трафика из заранее полученной карты
-        const traffic = trafficById.get(id);
+        // Статистика трафика из заранее полученной карты (Xray индексирует её по email)
+        const statsKey = (client.email ?? "").trim() || id;
+        const traffic = trafficById.get(statsKey) ?? trafficById.get(id);
 
         return {
           username,
@@ -290,40 +250,75 @@ export class XrayService {
       ? serverConfig.inbounds
       : [];
 
+    const inboundIndex = findVlessInboundIndex(inbounds);
+
     // Если нет входных точек, то ошибка
-    if (!inbounds.length) {
+    if (inboundIndex < 0) {
       throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
     }
 
-    // Первая входная точка
-    const inbound = inbounds[0];
+    // Основная VLESS входная точка
+    const inbound = inbounds[inboundIndex];
 
-    // Настройки первой входной точки
+    // Настройки входной точки
     const settings = inbound.settings;
     if (!settings) {
       throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
     }
 
-    // Клиенты внутри первой входной точки
+    // Клиенты внутри входной точки
     const clients = Array.isArray(settings.clients) ? settings.clients : [];
-
-    // Если нет клиентов, то ошибка
-    if (!Array.isArray(clients)) {
-      throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
-    }
 
     // Если клиент уже существует, то ошибка
     if (clients.some((client) => client?.id === clientId)) {
       throw new APIError(ClientErrorCode.CONFLICT);
     }
 
-    // Добавляем клиента в конфиг
-    clients.push({
+    // Параметры транспорта и безопасности серверного inbound
+    const inboundParams = resolveXrayInboundParams(inbound);
+
+    // Ключи REALITY или отпечаток TLS-сертификата считываем до изменения конфига
+    let realityPublicKey = "";
+    let realityShortId = "";
+    let tlsPinnedPeerCertSha256 = "";
+
+    if (inboundParams.security === "reality") {
+      const [publicKeyRaw, shortIdRaw] = await Promise.all([
+        this.xray.readFile(AppContract.Xray.PATHS.PUBLIC_KEY),
+        this.xray.readFile(AppContract.Xray.PATHS.SHORT_ID),
+      ]);
+
+      realityPublicKey = publicKeyRaw.trim();
+      realityShortId =
+        shortIdRaw.trim() ||
+        inbound.streamSettings?.realitySettings?.shortIds?.[0]?.trim() ||
+        "";
+
+      // Если нет публичного ключа или shortId для REALITY, то ошибка
+      if (!realityPublicKey || !realityShortId) {
+        throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
+      }
+    } else if (inboundParams.security === "tls") {
+      try {
+        const { stdout } = await this.xray.run(
+          `openssl x509 -noout -fingerprint -sha256 -in ${AppContract.Xray.PATHS.TLS_CERT} 2>/dev/null || true`,
+        );
+        tlsPinnedPeerCertSha256 = parseTlsCertFingerprint(stdout);
+      } catch {
+        // Самоподписанный сертификат может отсутствовать при внешнем TLS
+      }
+    }
+
+    // Добавляем клиента в конфиг (email нужен для Xray Stats API)
+    const clientEntry: XrayClientEntry = {
       id: clientId,
-      flow: "xtls-rprx-vision",
+      email: clientId,
+      ...(inboundParams.serverFlow ? { flow: inboundParams.serverFlow } : {}),
       username: clientName,
       expiresAt: options?.expiresAt ?? null,
-    });
+    };
+
+    clients.push(clientEntry);
 
     // Обновляем конфиг
     inbound.settings = {
@@ -332,7 +327,7 @@ export class XrayService {
     };
 
     // Обновляем конфиг сервера
-    inbounds[0] = inbound;
+    inbounds[inboundIndex] = inbound;
     serverConfig.inbounds = inbounds;
 
     // Обновляем конфиг сервера
@@ -349,60 +344,31 @@ export class XrayService {
         ? inbound.port
         : Number(AppContract.Xray.DEFAULTS.PORT);
 
-    // Название сайта
-    const siteName =
-      serverConfig?.inbounds?.[0]?.streamSettings?.realitySettings
-        ?.serverNames?.[0] ?? AppContract.Xray.DEFAULTS.SITE;
-
-    // Публичный ключ
-    const publicKey = (
-      await this.xray.readFile(AppContract.Xray.PATHS.PUBLIC_KEY)
-    ).trim();
-
-    // Short ID
-    const shortId = (
-      await this.xray.readFile(AppContract.Xray.PATHS.SHORT_ID)
-    ).trim();
-
-    // Если нет публичного ключа или ID, то ошибка
-    if (!publicKey || !shortId) {
-      throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
-    }
-
-    // Шаблон клиентского конфига
-    const template = XrayService.XRAY_CLIENT_TEMPLATE.replace(
-      /\$SERVER_IP_ADDRESS/g,
-      serverHost || AppContract.Xray.DEFAULTS.SITE,
-    )
-      .replace(/\$XRAY_SERVER_PORT/g, String(xrayPort))
-      .replace(/\$XRAY_CLIENT_ID/g, clientId)
-      .replace(/\$XRAY_PUBLIC_KEY/g, publicKey)
-      .replace(/\$XRAY_SHORT_ID/g, shortId)
-      .replace(/\$XRAY_SITE_NAME/g, siteName);
-
-    // Парсим шаблон клиентского конфига
-    let xrayConfigData: unknown;
-    try {
-      xrayConfigData = JSON.parse(template);
-    } catch {
-      throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
-    }
-
     // Конфиг клиента
+    const xrayConfigData = buildXrayClientConfig({
+      serverHost,
+      port: xrayPort,
+      clientId,
+      inbound,
+      params: inboundParams,
+      realityPublicKey,
+      realityShortId,
+      tlsPinnedPeerCertSha256,
+    });
     const xrayConfigString = JSON.stringify(xrayConfigData, null, 2);
 
     // DNS сервера
     const dns1 = AppContract.DNS.PRIMARY;
     const dns2 = AppContract.DNS.SECONDARY;
 
-    // Конфиг контейнера Xray
+    // Конфиг контейнера Xray (port строкой — так его читает XrayServerConfig::fromJson в клиенте)
     const xrayContainerConfig = {
       container: AppContract.Xray.DOCKER_CONTAINER,
       xray: {
         last_config: xrayConfigString,
-        port: xrayPort,
-        site: siteName,
-        transport_proto: "tcp",
+        port: String(xrayPort),
+        site: inboundParams.site,
+        transport_proto: inboundParams.transportProto,
       },
     };
 
@@ -460,11 +426,12 @@ export class XrayService {
       ? serverConfig.inbounds
       : [];
 
-    if (!inbounds.length) {
+    const inboundIndex = findVlessInboundIndex(inbounds);
+    if (inboundIndex < 0) {
       throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
     }
 
-    const inbound = inbounds[0];
+    const inbound = inbounds[inboundIndex];
     const settings = inbound.settings;
 
     if (!settings) {
@@ -529,7 +496,7 @@ export class XrayService {
       clients,
       clientsDisabled,
     };
-    inbounds[0] = inbound;
+    inbounds[inboundIndex] = inbound;
     serverConfig.inbounds = inbounds;
 
     await this.xray.writeServerConfig(JSON.stringify(serverConfig, null, 2));
@@ -557,15 +524,17 @@ export class XrayService {
       ? serverConfig.inbounds
       : [];
 
+    const inboundIndex = findVlessInboundIndex(inbounds);
+
     // Если нет входных точек, то ошибка
-    if (!inbounds.length) {
+    if (inboundIndex < 0) {
       throw new APIError(ServerErrorCode.INTERNAL_SERVER_ERROR);
     }
 
-    // Первая входная точка
-    const inbound = inbounds[0];
+    // Основная входная точка
+    const inbound = inbounds[inboundIndex];
 
-    // Настройки первой входной точки
+    // Настройки входной точки
     const settings = inbound.settings;
 
     // Если нет настроек, то ошибка
@@ -599,7 +568,7 @@ export class XrayService {
       clients: updatedClients,
       clientsDisabled: updatedDisabledClients,
     };
-    inbounds[0] = inbound;
+    inbounds[inboundIndex] = inbound;
     serverConfig.inbounds = inbounds;
 
     // Обновляем конфиг сервера
@@ -629,9 +598,10 @@ export class XrayService {
       ? serverConfig.inbounds
       : [];
 
-    if (!inbounds.length) return 0;
+    const inboundIndex = findVlessInboundIndex(inbounds);
+    if (inboundIndex < 0) return 0;
 
-    const inbound = inbounds[0];
+    const inbound = inbounds[inboundIndex];
     const settings = inbound.settings;
     const clients = Array.isArray(settings?.clients) ? settings!.clients! : [];
     const clientsDisabled = Array.isArray(settings?.clientsDisabled)
@@ -656,7 +626,7 @@ export class XrayService {
       clients: kept,
       clientsDisabled: [...clientsDisabled, ...expired],
     };
-    inbounds[0] = inbound;
+    inbounds[inboundIndex] = inbound;
     serverConfig.inbounds = inbounds;
 
     await this.xray.writeServerConfig(JSON.stringify(serverConfig, null, 2));

@@ -72,6 +72,7 @@ export const AppContract = {
       PUBLIC_KEY: "/opt/amnezia/xray/xray_public.key",
       PRIVATE_KEY: "/opt/amnezia/xray/xray_private.key",
       SHORT_ID: "/opt/amnezia/xray/xray_short_id.key",
+      TLS_CERT: "/opt/amnezia/xray/tls_cert.pem",
     } as const,
 
     // Значения по умолчанию для Xray
@@ -79,6 +80,9 @@ export const AppContract = {
       PORT: "443",
       SITE: "max.ru",
       API_PORT: "10085",
+      LOCAL_PORT: 10808,
+      FLOW: "xtls-rprx-vision",
+      FINGERPRINT: "firefox",
     } as const,
   },
 
